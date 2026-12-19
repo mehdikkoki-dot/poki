@@ -1,0 +1,25 @@
+name: Local Chat IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply local chat patch
+        run: git apply --whitespace=nowarn poki-local.patch
+      - id: build
+        uses: ./.github/actions/build-ipa
+        with:
+          editions: external
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Poki-local-chat-unsigned
+          path: out/
+          if-no-files-found: error
