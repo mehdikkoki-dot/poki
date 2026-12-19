@@ -1,0 +1,323 @@
+--- a/native/ios-app/Poki/Chat/ModelUses.swift
++++ b/native/ios-app/Poki/Chat/ModelUses.swift
+@@ -5,8 +5,8 @@
+ 
+ // What each model is used for, in one place (the owner, 2026-11-20): the Models page has one picker
+ // per use (Chat, Voice, Decisions, Senses), each in sections by provider, and every provider has a
+-// tick list per use of the models those pickers offer. Local models can only decide and write
+-// Senses' notes; Senses only ever runs on a local model.
++// tick list per use of the models those pickers offer. A downloaded local model can also answer in
++// Chat, on this iPhone only and without phone control; Senses only ever runs on a local model.
+ 
+ /// What a model can be used for.
+ enum ModelUse: String, CaseIterable, Identifiable, Hashable {
+@@ -40,8 +40,8 @@
+         }
+     }
+ 
+-    /// Local models only decide and write Senses' notes.
+-    var local: Bool { self == .decision || self == .senses }
++    /// Local models answer in Chat (downloaded model only), decide, and write Senses' notes.
++    var local: Bool { self == .chat || self == .decision || self == .senses }
+     /// Senses never leaves the phone.
+     var accounts: Bool { self != .senses }
+ }
+@@ -71,7 +71,7 @@
+     /// The uses this provider can serve.
+     var uses: [ModelUse] {
+         switch self {
+-        case .local: [.decision, .senses]
++        case .local: [.chat, .decision, .senses]
+         // Custom providers cannot decide yet (AccountDecisions.canDecide), so Decisions is not offered.
+         case .custom: [.chat, .voice]
+         case .account(let provider):
+@@ -238,6 +238,38 @@
+     }
+ }
+ 
++/// The local model picked for Chat, kept apart from the account pick (`ModelKeys`) so choosing a
++/// local model never needs a key and choosing an account model clears it. The pick is kept even
++/// when the model is later removed: Chat then says so instead of silently sending the message to
++/// an account model the owner did not pick for it. Only the downloaded model answers in Chat for
++/// now; an Apple Intelligence pick is kept so Chat can say that plainly.
++enum LocalChatModel {
++    static let key = "chat.localModel"
++
++    static func current(storage: PokiStorage = .live) -> LocalModel? {
++        guard let saved = storage.defaults.string(forKey: key) else { return nil }
++        if saved == LocalModel.apple.id { return .apple }
++        let prefix = "downloaded."
++        guard saved.hasPrefix(prefix) else { return nil }
++        let choice = String(saved.dropFirst(prefix.count))
++        return choice.isEmpty ? nil : .downloaded(choice)
++    }
++
++    static func set(_ model: LocalModel, storage: PokiStorage = .live) {
++        storage.defaults.set(model.id, forKey: key)
++    }
++
++    static func clear(storage: PokiStorage = .live) {
++        storage.defaults.removeObject(forKey: key)
++    }
++
++    /// The downloaded model is picked for Chat and is on the phone, ready to answer.
++    @MainActor static var canAnswer: Bool {
++        guard case .downloaded(let choice)? = current() else { return false }
++        return LocalModel.downloaded(choice).onPhone
++    }
++}
++
+ // MARK: Decisions on an account
+ 
+ /// The models of an account that its Decisions picker offers: Luna and the fast models until the
+@@ -351,6 +383,7 @@
+     @MainActor static func current(_ use: ModelUse, storage: PokiStorage = .live) -> ModelPick {
+         switch use {
+         case .chat:
++            if let local = LocalChatModel.current(storage: storage) { return .local(local) }
+             return ModelKeys.hasUsableKey(in: storage) ? .account(ModelKeys.selectedProvider(in: storage), ModelKeys.selectedModel(in: storage)) : .off
+         case .voice:
+             if ModelAccounts.chatGPTVoiceStatus(storage: storage) == .active {
+@@ -375,7 +408,10 @@
+     /// Makes `pick` the model of `use`.
+     @MainActor static func pick(_ pick: ModelPick, for use: ModelUse, storage: PokiStorage = .live) {
+         switch (use, pick) {
++        case (.chat, .local(let model)): LocalChatModel.set(model, storage: storage)
++        case (.chat, .off): LocalChatModel.clear(storage: storage)
+         case (.chat, .account(let provider, let id)):
++            LocalChatModel.clear(storage: storage)
+             ModelKeys.choose(provider, model: id, in: storage)
+             return
+         case (.voice, .voice(let account, let id)):
+@@ -652,7 +688,12 @@
+ 
+     private var footer: String {
+         switch use {
+-        case .chat: AppLocalization.text(LocalizedStringResource("Ticked models are offered under Chat on the Models page and on Poki’s card. Fast models without long thinking answer quickest on the phone."))
++        case .chat:
++            if case .local = provider {
++                AppLocalization.text(LocalizedStringResource("Ticked local models are offered under Chat on the Models page. The downloaded model answers in Chat on this iPhone, with no account or key and no phone control. Apple Intelligence cannot answer in Chat yet."))
++            } else {
++                AppLocalization.text(LocalizedStringResource("Ticked models are offered under Chat on the Models page and on Poki’s card. Fast models without long thinking answer quickest on the phone."))
++            }
+         case .voice:
+             if provider == .account(.gemini) {
+                 AppLocalization.text(LocalizedStringResource("Ticked models are offered under Voice on the Models page. Live voice connects directly to Gemini Live."))
+--- a/native/ios-app/Poki/Chat/ChatModel.swift
++++ b/native/ios-app/Poki/Chat/ChatModel.swift
+@@ -639,6 +639,9 @@
+         enum Engine {
+             case direct(ModelClient, String, [MemoryNote])
+             case pi(Model)
++            /// The downloaded model on this iPhone: the prompt (recent conversation and the
++            /// owner's message) and its instructions. Chat only, no tools or phone control.
++            case local(String, String)
+         }
+         let text: String
+         let you: ChatEntry
+@@ -825,6 +828,37 @@
+         lastSplitViewLayout = nil
+         waitingForSplitView = false
+         if kind == .poki { Haptics.sent() }
++        // A local model picked for Chat answers on this iPhone: no account, key or provider is
++        // asked for, and the message is never sent to an account model instead. Handed-over tasks
++        // (`ask_poki`) keep the account path, since they may need the phone's tools.
++        if kind == .poki, let local = LocalChatModel.current() {
++            switch local {
++            case .apple:
++                add(.poki(BacktapeModel.shared.ready
++                    ? AppLocalization.text(LocalizedStringResource("Apple Intelligence is picked for Chat, but Chat on this iPhone only runs the downloaded model in this version. Pick \(BacktapeModel.shared.choice.name) under Settings, then Models, then Chat — or pick an account model there."))
++                    : AppLocalization.text(LocalizedStringResource("Apple Intelligence is picked for Chat, but Chat on this iPhone only runs a downloaded model in this version, and none is downloaded yet. Download one under Settings, then Models, then Local, and pick it under Chat — or pick an account model there."))))
++                return nil
++            case .downloaded:
++                guard local.onPhone else {
++                    add(.poki(AppLocalization.text(LocalizedStringResource("The local model picked for Chat is not ready on this iPhone. Download it under Settings, then Models, then Local, and try again — or pick an account model under Chat."))))
++                    return nil
++                }
++            }
++            planID = nil; noteID = nil; cardID = nil; modelPlan = nil
++            taskRequestID = you.id
++            taskApp = nil
++            taskApps = TaskApps(); taskRequest = linkedTask ?? text; toolRoute = nil
++            taskAsks = false
++            secretQuestionRefusals = 0
++            usesSplitView = false
++            splitViewSession = nil
++            return PreparedSend(text: text, you: you, message: message, runSession: sessionID,
++                                provider: ModelKeys.selectedProvider, model: BacktapeModel.shared.choice.name,
++                                continuation: continuation, countedScroll: nil, isRetry: again,
++                                inSplitView: false, asking: false, images: lastImages, namedApps: [],
++                                engine: .local(localPrompt(message: message, youID: you.id),
++                                               Self.localChatInstructions))
++        }
+         let provider = ModelKeys.selectedProvider
+         let key = ModelKeys.key(provider)
+         let available = provider.signsIn ? ChatGPTAccount.signedIn : key != nil || provider == .custom && ModelKeys.hasUsableKey
+@@ -882,6 +916,40 @@
+                             engine: .pi(piModel), quickRequest: quickRequest)
+     }
+ 
++    /// What the downloaded model is told in Chat. It has no tools in this version, so it must
++    /// never claim it acted on the phone.
++    private static let localChatInstructions = """
++    You are Poki, a friendly assistant chatting with the owner on their iPhone. You run entirely \
++    on this iPhone: no account, no internet, and in this version no tools and no control of the \
++    phone. Never claim you opened an app, sent a message, or did anything on the phone; if the \
++    owner asks you to act on the phone, say plainly that the local model can only chat for now \
++    and an account model under Settings, then Models, then Chat is needed for phone tasks. \
++    Reply in the owner's language. If they write Algerian Darija or Arabic, answer in natural \
++    Algerian Darija (say صايي, not صافي), warm and simple; if they write French or English, \
++    answer in that language. Keep answers short and clear unless asked for detail. You cannot \
++    see attached pictures in this version; if pictures are mentioned, say so and ask the owner \
++    to describe them.
++    """
++
++    /// The downloaded model reads one prompt, so the recent conversation goes in as plain lines
++    /// ahead of the owner's message. Kept small: the model and its window are small.
++    private func localPrompt(message: String, youID: UUID) -> String {
++        let history = entries.filter { $0.id != youID }.suffix(12).compactMap { entry -> String? in
++            switch entry.kind {
++            case .you(let text, _), .answer(let text):
++                return "Owner: \(String(text.prefix(500)))"
++            case .poki(let text):
++                return "Poki: \(String(text.prefix(500)))"
++            default:
++                return nil
++            }
++        }
++        let latest = message.isEmpty ? Self.picturesOnly : message
++        let pictures = lastImages.isEmpty ? "" : "\n(The owner also attached pictures, which you cannot see.)"
++        let conversation = history.isEmpty ? "" : "Conversation so far:\n" + history.joined(separator: "\n") + "\n\n"
++        return "\(conversation)Owner: \(latest)\(pictures)\n\nReply as Poki to the last Owner message."
++    }
++
+     private func showCountedScrollQuestion(replyingTo id: UUID) -> String? {
+         guard let text = countedScrollReplyQuestion, let messageScroll,
+               let request = entries.last(where: { $0.id == id }) else { return nil }
+@@ -925,6 +993,30 @@
+             }
+             logEnd("direct", outcome: nil, session: prepared.runSession, text: prepared.text, stopped: !current)
+             if current { running = false; awaitingModel = false }
++        case .local(let prompt, let instructions):
++            // Not a phone task: no capture, plan card or automation is begun, so none is ended.
++            // `send` has already set `running`; Stop moves the token on and says Stopped, and a
++            // late answer after that is dropped rather than written over the next turn.
++            taskStart = Date(); toolCalls = 0; taskResult = nil; taskText = prepared.text
++            awaitingModel = true
++            let answer = await BacktapeModel.shared.respond(to: prompt, instructions: instructions,
++                                                            maxTokens: 384, temperature: 0.4)
++            guard runToken == token, !Task.isCancelled else { return }
++            awaitingModel = false
++            let reply = answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            if reply.isEmpty {
++                let words = AppLocalization.text(LocalizedStringResource("The local model on this iPhone did not answer. Try again, or pick an account model under Settings, then Models, then Chat."))
++                add(.note(.problem(words)))
++                lastOutcome = .failed(words)
++            } else {
++                markDelivered(prepared.you.id)
++                add(.poki(reply))
++                lastOutcome = .done
++            }
++            running = false
++            persist()
++            store.flush(sessionID: prepared.runSession)
++            AppLog.shared.add("chat", "task ended: local, \(prepared.model), \(reply.isEmpty ? "no answer" : "answered")")
+         case .pi(let piModel):
+             let timing = ChatStepTiming(session: prepared.runSession, task: prepared.you.id)
+             timing.record("task_start", "engine=pi")
+--- a/native/ios-app/Poki/Chat/ModelKeys.swift
++++ b/native/ios-app/Poki/Chat/ModelKeys.swift
+@@ -502,6 +502,8 @@
+     }
+ 
+     static func setSelectedProvider(_ provider: ModelProvider, in storage: PokiStorage = .live) {
++        // Choosing an account provider for Chat replaces any local model picked for it.
++        LocalChatModel.clear(storage: storage)
+         storage.defaults.set(provider.rawValue, forKey: "chat.provider")
+         saved += 1
+     }
+@@ -535,6 +537,8 @@
+     }
+ 
+     static func choose(_ provider: ModelProvider, model id: String, in storage: PokiStorage) {
++        // Choosing an account model for Chat replaces any local model picked for it.
++        LocalChatModel.clear(storage: storage)
+         saveModel(id, for: provider, in: storage)
+         storage.defaults.set(provider.rawValue, forKey: "chat.provider")
+         saved += 1
+--- a/native/ios-app/Poki/Chat/ChatView.swift
++++ b/native/ios-app/Poki/Chat/ChatView.swift
+@@ -567,7 +567,7 @@
+                 }
+             }
+         }
+-        if !ModelKeys.hasUsableKey {
++        if !ModelKeys.hasUsableKey, !LocalChatModel.canAnswer {
+             return SetupIssueHint(
+                 message: AppLocalization.text(LocalizedStringResource("Poki needs a model account before it can reply.")),
+                 link: AppLocalization.text(LocalizedStringResource("Add an Account ›")),
+--- a/native/ios-app/Poki/Settings/LocalModels.swift
++++ b/native/ios-app/Poki/Settings/LocalModels.swift
+@@ -4,8 +4,8 @@
+ 
+ /// Settings › Models › Local: the provider that is always there. It holds the models on this iPhone,
+ /// Apple Intelligence where the iPhone has it and the models that can be downloaded, and what they
+-/// are used for. Local models can only decide and write Senses' notes. Nothing they are asked leaves
+-/// the phone.
++/// are used for. The downloaded model can answer in Chat, decide and write Senses' notes. Nothing
++/// they are asked leaves the phone.
+ struct LocalProviderDetail: View {
+     @State private var version = ModelKeys.saved
+     let model = BacktapeModel.shared
+@@ -68,7 +68,7 @@
+                 .settingsHeader()
+             } footer: {
+                 Group {
+-                    Text("Local models can be used for decisions and for Senses, which reads the screen and checks privacy on this iPhone.")
++                    Text("The downloaded model can be used for Chat, decisions and Senses, which reads the screen and checks privacy on this iPhone. In Chat it answers on this iPhone with no account or key; it cannot control the phone. Apple Intelligence cannot answer in Chat yet.")
+                 }
+                 .settingsFooter()
+             }
+@@ -247,7 +247,7 @@
+             }
+         }
+         if stoppedPart { return "The download was stopped before it finished. The files already downloaded are kept." }
+-        if ready { return "This model is on this iPhone and runs here. Choose it under Decisions or Senses on the Models page." }
++        if ready { return "This model is on this iPhone and runs here. Choose it under Chat, Decisions or Senses on the Models page. In Chat it answers on this iPhone with no account or key; it cannot control the phone." }
+         return "Only one downloaded model is kept, and downloading this one removes the one before. Screen History uses it for its notes where the iPhone has no Apple Intelligence."
+     }
+ }
+--- a/native/ios-app/PokiTests/ModelUsesTests.swift
++++ b/native/ios-app/PokiTests/ModelUsesTests.swift
+@@ -10,7 +10,7 @@
+     private let keys = [
+         "custom.providers", "chat.customProvider", "chat.provider", "chat.model.custom", "models.enabled.custom",
+         "models.enabled.openai", "models.listed.openai", "decisions.offered.openai", "decisions.offered.custom",
+-        "senses.model", "local.offered.senses", "local.offered.decision", "quickFixes.choice",
++        "senses.model", "local.offered.senses", "local.offered.decision", "local.offered.chat", "chat.localModel", "quickFixes.choice",
+         "quickFixes.account.provider", "quickFixes.account.model",
+     ]
+ 
+@@ -60,12 +60,21 @@
+     func testSensesOffersOnlyLocalModels() {
+         XCTAssertTrue(ModelPicks.groups(.senses).allSatisfy { $0.id == "local" })
+         XCTAssertFalse(ProviderRef.account(.openai).uses.contains(.senses))
+-        XCTAssertEqual(ProviderRef.local.uses, [.decision, .senses])
++        XCTAssertEqual(ProviderRef.local.uses, [.chat, .decision, .senses])
+         SensesLocalModel.set(nil)
+         XCTAssertNil(SensesLocalModel.current)
+         XCTAssertEqual(ModelPicks.current(.senses), .off)
+     }
+ 
++    func testDownloadedLocalModelCanBePickedForChatAndAccountPickClearsIt() {
++        ModelPicks.pick(.local(.downloaded("qwen35")), for: .chat)
++        XCTAssertEqual(ModelPicks.current(.chat), .local(.downloaded("qwen35")))
++        XCTAssertEqual(LocalChatModel.current(), .downloaded("qwen35"))
++
++        ModelPicks.pick(.account(.custom, CustomProviders.choiceID(UUID(), "a")), for: .chat)
++        XCTAssertNil(LocalChatModel.current())
++    }
++
+     func testLocalIsAlwaysListedFirst() {
+         XCTAssertEqual(ProviderRef.all.first, .local)
+     }
